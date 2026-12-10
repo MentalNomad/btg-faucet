@@ -1,0 +1,7 @@
+/.local/
+/public/source.tar.gz
+*.sqlite3
+*.sqlite3-*
+*.log
+__pycache__/
+*.pyc

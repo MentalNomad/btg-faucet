@@ -1,0 +1,21 @@
+{
+    "profile": "notarynet",
+    "enabled": false,
+    "rpc_port": 38432,
+    "rpc_user": "",
+    "rpc_pass": "",
+    "wallet_name": "btg-faucet-notarynet",
+    "wallet_identity_address": "",
+    "signed_anchor_height": 1,
+    "signed_anchor_hash": "",
+    "access_token": "",
+    "client_hash_key": "",
+    "amount_sats": 100000,
+    "max_fee_sats": 1000,
+    "fee_rate_btc_kvb": "0.00002000",
+    "destination_cooldown_seconds": 3600,
+    "client_cooldown_seconds": 60,
+    "network_window_seconds": 86400,
+    "network_max_claims": 50,
+    "network_max_spend_sats": 10000000
+}

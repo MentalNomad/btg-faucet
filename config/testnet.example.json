@@ -1,0 +1,21 @@
+{
+    "profile": "testnet",
+    "enabled": false,
+    "rpc_port": 18332,
+    "rpc_user": "",
+    "rpc_pass": "",
+    "wallet_name": "btg-faucet-testnet",
+    "wallet_identity_address": "",
+    "signed_anchor_height": 107749,
+    "signed_anchor_hash": "00076f111aea82036f4a9030456aaf34b4b32d404859688573cb285b8238906f",
+    "access_token": "",
+    "client_hash_key": "",
+    "amount_sats": 100000,
+    "max_fee_sats": 1000,
+    "fee_rate_btc_kvb": "0.00002000",
+    "destination_cooldown_seconds": 3600,
+    "client_cooldown_seconds": 60,
+    "network_window_seconds": 86400,
+    "network_max_claims": 50,
+    "network_max_spend_sats": 10000000
+}
