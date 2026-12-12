@@ -1,7 +1,7 @@
 <?php
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025-2026 Tech1k <hello@tech1k.com>
-// Core-family claim form adapted for BTG, 2026-11-06. See LICENSE.
+// Core-family claim form adapted for BTG, 2026-11-06. Receipt display updated 2026-12-11. See LICENSE.
 declare(strict_types=1);
 
 require __DIR__ . '/../app.php';
@@ -23,7 +23,7 @@ function form_value(string $key): string
 
 $network = '';
 $label = 'BTG faucet';
-$amount = '';
+$sats = null;
 $address = form_value('address');
 $selected = form_value('network');
 $requestId = form_value('request_id');
@@ -32,20 +32,18 @@ if (!preg_match('/\A[0-9a-f]{32}\z/', $requestId)) {
 }
 $result = [];
 $ready = false;
-$allowRetry = false;
+$health = [];
 try {
     $config = faucet_config();
     $network = $config['profile'];
     $label = $config['network_label'];
     $sats = $config['amount_sats'];
-    $amount = sprintf('%d.%08d BTG', intdiv($sats, 100000000), $sats % 100000000);
     if ($method === 'POST') {
         $result = faucet_submit_request($config, $_POST, form_value('access_code'));
         http_response_code(faucet_status_code($result['status']));
     }
     $health = faucet_service($config)->health();
     $ready = $health['ready'];
-    $allowRetry = $config['enabled'] && $health['identity_ok'] && ($result['status'] ?? '') === 'send_pending';
     if ($method === 'GET' && !$ready) {
         http_response_code(503);
     }
@@ -56,10 +54,19 @@ try {
     }
 }
 
-$status = $result['status'] ?? '';
+$status = $result['status'] ?? $health['claim_limit'] ?? '';
+$pending = $status === 'send_pending';
+$failed = isset($result['claim_id']) && in_array($status, ['send_failed', 'faucet_unavailable'], true);
+// A typo during a receipt check must not strand the original ID when new claims are paused.
+$retry = $pending || ($method === 'POST' && $requestId === form_value('request_id') &&
+    in_array($status, ['access_denied', 'invalid_request', 'invalid_address', 'wrong_network', 'request_conflict'], true));
+$button = $pending ? 'Check payout' : ($retry ? 'Retry' : 'Claim BTG');
+$sats = $result['amount_sats'] ?? $sats;
 $message = match ($status) {
     'ok' => 'Payout submitted to BTG Core.',
-    'send_pending' => 'Payout pending. Submit this same form again to check its status.',
+    'send_pending' => $config['enabled']
+        ? 'Payout pending. Submit this same form again to check its status.'
+        : 'Payout pending. Processing is paused. You can check the existing receipt.',
     'invalid_address' => 'Enter an address accepted on this network.',
     'wrong_network' => 'Select the network shown on this instance.',
     'invalid_request' => 'Check the address and submit again.',
@@ -69,7 +76,8 @@ $message = match ($status) {
     'daily_cap' => 'This instance has reached its claim limit for the current window.',
     'budget_exhausted' => 'This instance has reached its payout budget.',
     '' => '',
-    default => 'Claims are currently unavailable on this instance.',
+    default => $failed ? 'This claim failed before broadcast. No payment was sent.'
+                       : 'Claims are currently unavailable on this instance.',
 };
 ?>
 <!doctype html>
@@ -85,8 +93,9 @@ $message = match ($status) {
     <main id="main" class="filled">
         <section class="card">
             <h1><?= escape($label) ?></h1>
-            <?php if ($amount !== ''): ?>
-                <p>Each claim pays <strong><?= escape($amount) ?></strong> from this instance's test wallet.</p>
+            <?php if ($sats !== null): ?>
+                <p><?= isset($result['claim_id']) ? 'Claim amount' : 'Amount per claim' ?>
+                    <strong><?= sprintf('%d.%08d BTG', intdiv($sats, 100000000), $sats % 100000000) ?></strong></p>
             <?php endif; ?>
             <?php if ($message !== ''): ?>
                 <p role="status"><strong><?= escape($message) ?></strong></p>
@@ -96,7 +105,9 @@ $message = match ($status) {
             <?php if (isset($result['txid'])): ?>
                 <p>Transaction ID <code class="mono"><?= escape($result['txid']) ?></code></p>
             <?php endif; ?>
-            <?php if ($network !== '' && $status !== 'ok'): ?>
+            <?php if ($status === 'ok' || $failed): ?>
+                <p><a href="/">Start a new claim</a></p>
+            <?php elseif ($network !== ''): ?>
                 <form method="post" action="/">
                     <input type="hidden" name="request_id" value="<?= escape($requestId) ?>">
                     <p>
@@ -117,10 +128,8 @@ $message = match ($status) {
                         <input class="forminput" type="password" id="access-code" name="access_code"
                             maxlength="64" autocomplete="off" required>
                     </p>
-                    <button class="formbtn" type="submit" <?= $ready || $allowRetry ? '' : 'disabled' ?>><?= $status === 'send_pending' ? 'Check payout' : 'Claim BTG' ?></button>
+                    <button class="formbtn" type="submit" <?= $ready || $retry ? '' : 'disabled' ?>><?= $button ?></button>
                 </form>
-            <?php elseif ($status === 'ok'): ?>
-                <p><a href="/">Start a new claim</a></p>
             <?php endif; ?>
         </section>
         <footer>

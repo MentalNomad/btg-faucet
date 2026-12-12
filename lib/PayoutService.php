@@ -79,9 +79,6 @@ final class PayoutService
             if ($existing !== false) {
                 return $this->receipt($this->findClaim($requestId));
             }
-            if ($this->outstanding() > 0) {
-                return ['status' => 'faucet_unavailable'];
-            }
             $claim = $this->reserve($requestId, $destination, $clientHash);
             if (isset($claim['status'])) {
                 return $claim;
@@ -90,30 +87,48 @@ final class PayoutService
         });
     }
 
+    private function claimBudget(): int
+    {
+        return $this->config['amount_sats'] + $this->config['max_fee_sats'];
+    }
+
+    // Health is advisory. A reservation always rechecks the same limits inside BEGIN IMMEDIATE.
+    private function capacity(int $now, ?string $script = null, ?string $client = null): array
+    {
+        $statement = $this->db->prepare("SELECT
+            MAX(CASE WHEN destination_script = ? THEN created_at END) AS destination_latest,
+            MAX(CASE WHEN client_hash = ? THEN created_at END) AS client_latest,
+            COUNT(CASE WHEN created_at > ? THEN 1 END) AS window_count,
+            COALESCE(SUM(budget_sats), 0) AS lifetime,
+            COUNT(CASE WHEN state IN ('reserved', 'signed') THEN 1 END) AS pending_count
+            FROM faucet_claims WHERE state <> 'failed'");
+        $statement->execute([$script, $client, $now - $this->config['network_window_seconds']]);
+        $usage = $statement->fetch(PDO::FETCH_ASSOC);
+        $limit = match (true) {
+            $usage['destination_latest'] !== null &&
+                $usage['destination_latest'] > $now - $this->config['destination_cooldown_seconds'],
+            $usage['client_latest'] !== null &&
+                $usage['client_latest'] > $now - $this->config['client_cooldown_seconds'] => 'rate_limited',
+            $usage['window_count'] >= $this->config['network_max_claims'] => 'daily_cap',
+            $usage['lifetime'] + $this->claimBudget() > $this->config['network_max_spend_sats'] => 'budget_exhausted',
+            default => null,
+        };
+        return ['claim_limit' => $limit, 'pending_count' => $usage['pending_count']];
+    }
+
     private function reserve(string $requestId, array $destination, string $clientHash): array
     {
-        $now = time();
         $amount = $this->config['amount_sats'];
-        $budget = $amount + $this->config['max_fee_sats'];
+        $budget = $this->claimBudget();
         $this->db->exec('BEGIN IMMEDIATE');
         try {
-            $statement = $this->db->prepare("SELECT
-                COALESCE(MAX(CASE WHEN destination_script = ? THEN created_at END), 0) AS destination_latest,
-                COALESCE(MAX(CASE WHEN client_hash = ? THEN created_at END), 0) AS client_latest,
-                COALESCE(SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END), 0) AS window_count,
-                COALESCE(SUM(budget_sats), 0) AS lifetime
-                FROM faucet_claims WHERE state <> 'failed'");
-            $statement->execute([$destination['script'], $clientHash, $now - $this->config['network_window_seconds']]);
-            $limits = $statement->fetch(PDO::FETCH_ASSOC);
-            if ($limits['destination_latest'] > $now - $this->config['destination_cooldown_seconds'] ||
-                $limits['client_latest'] > $now - $this->config['client_cooldown_seconds']) {
-                return ['status' => 'rate_limited'];
+            $now = time();
+            $capacity = $this->capacity($now, $destination['script'], $clientHash);
+            if ($capacity['pending_count'] > 0) {
+                return ['status' => 'faucet_unavailable'];
             }
-            if ($limits['window_count'] >= $this->config['network_max_claims']) {
-                return ['status' => 'daily_cap'];
-            }
-            if ($limits['lifetime'] + $budget > $this->config['network_max_spend_sats']) {
-                return ['status' => 'budget_exhausted'];
+            if ($capacity['claim_limit'] !== null) {
+                return ['status' => $capacity['claim_limit']];
             }
             $insert = $this->db->prepare("INSERT INTO faucet_claims
                 (request_id, destination, destination_script, client_hash, amount_sats, budget_sats, created_at, state)
@@ -236,26 +251,21 @@ final class PayoutService
         return $report;
     }
 
-    private function outstanding(): int
-    {
-        return (int)$this->db->query("SELECT COUNT(*) FROM faucet_claims
-            WHERE state IN ('reserved', 'signed')")->fetchColumn();
-    }
-
     public function health(): array
     {
-        $pending = $this->outstanding();
+        $capacity = $this->capacity(time());
         $identity = false;
         $funded = false;
         try {
             $this->wallet->assertIdentity($this->config);
             $identity = true;
-            $funded = $this->wallet->hasFunds($this->config['amount_sats'] + $this->config['max_fee_sats']);
+            $funded = $this->wallet->hasFunds($this->claimBudget());
         } catch (RuntimeException | DomainException) {
         }
-        return ['ready' => $identity && $funded && $this->config['enabled'] && $pending === 0,
+        return ['ready' => $identity && $funded && $this->config['enabled'] &&
+                $capacity['pending_count'] === 0 && $capacity['claim_limit'] === null,
             'enabled' => $this->config['enabled'], 'profile' => $this->config['profile'],
-            'identity_ok' => $identity, 'wallet_funded' => $funded, 'pending_count' => $pending];
+            'identity_ok' => $identity, 'wallet_funded' => $funded] + $capacity;
     }
 
     private function withWalletLock(callable $operation): array

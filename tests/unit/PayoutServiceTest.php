@@ -110,9 +110,16 @@ function cases(array $config): void
     $wallet->wrongIdentity = false;
     check(claim($service, 2, 'tbtg1another', 'second')['status'] === 'ok', 'second payout');
     check(claim($service, 3, 'tbtg1third', 'third')['status'] === 'daily_cap', 'network claim cap');
+    $health = $service->health();
+    check(!$health['ready'] && $health['claim_limit'] === 'daily_cap', 'window full');
+    $db->exec('UPDATE faucet_claims SET created_at = created_at - 86400');
+    $health = $service->health();
+    check(!$health['ready'] && $health['claim_limit'] === 'budget_exhausted',
+        'expired window releases count but keeps lifetime spend');
     $higherCap = ['network_max_claims' => 10, 'enabled' => true] + $config;
     $service = new PayoutService($db, $higherCap, $wallet);
     check(claim($service, 3, 'tbtg1third', 'third')['status'] === 'budget_exhausted', 'lifetime amount plus max fee cap');
+    check(claim($service, 1) === $receipt, 'receipt survives exhausted budget');
     foreach (['wallet_identity_address', 'signed_anchor_hash'] as $key) {
         $rejected = false;
         try {
@@ -125,15 +132,21 @@ function cases(array $config): void
 
     $db = new PDO('sqlite::memory:');
     $wallet = new FakeWallet();
-    $service = new PayoutService($db, $config, $wallet);
+    $cost = $config['amount_sats'] + $config['max_fee_sats'];
+    $service = new PayoutService($db, ['network_max_spend_sats' => $cost - 1] + $config, $wallet);
+    check(!$service->health()['ready'], 'budget must include the full fee cap');
+    $service = new PayoutService($db, ['network_max_spend_sats' => $cost] + $config, $wallet);
+    check($service->health()['ready'], 'exact budget for one claim');
     $wallet->fee = $config['max_fee_sats'] + 1;
     check(claim($service, 1)['status'] === 'send_failed', 'fee cap');
     check($db->query("SELECT state FROM faucet_claims")->fetchColumn() === 'failed' && !$wallet->sent,
         'fee failure preserves request ID and releases spend quota');
+    check($service->health()['ready'], 'failed claim releases capacity');
     $wallet->fee = 20;
     $wallet->loseReply = true;
     check(claim($service, 2)['status'] === 'ok' && count($wallet->sent) === 1,
         'lost response with mempool transaction');
+    check(!$service->health()['ready'], 'accepted claim holds its full fee cap');
 }
 
 function restart(array $config, string $path): void
@@ -142,6 +155,10 @@ function restart(array $config, string $path): void
     $wallet->failBeforeSigning = true;
     $service = new PayoutService(new PDO('sqlite:' . $path), $config, $wallet);
     check(claim($service, 1)['status'] === 'send_pending' && !$wallet->sent, 'reserved before signing');
+    $health = $service->health();
+    check(!$health['ready'] && $health['pending_count'] === 1, 'reservation blocks readiness');
+    check(claim($service, 2, 'tbtg1another', 'second')['status'] === 'faucet_unavailable' &&
+        $service->health()['pending_count'] === 1, 'pending work blocks a second reservation');
     unset($service);
     $wallet->failBeforeSigning = false;
     $wallet->failBroadcast = true;
